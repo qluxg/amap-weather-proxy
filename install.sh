@@ -106,6 +106,18 @@ const CITY_LIST = [
     txCounty: '',
     aliases: ['bengbushi', 'bengbu', 'bangbushi', 'bangbu', 'bbs', '蚌埠', '蚌埠市'],
   },
+  {
+    adcode: '370303',
+    province: '山东省',
+    provinceShort: '山东',
+    city: '张店区',
+    latitude: 36.8134,
+    longitude: 118.0179,
+    txProvince: '山东',
+    txCity: '淄博',
+    txCounty: '张店',
+    aliases: ['zhangdianqu', 'zhangdian', 'zdq', '张店', '张店区'],
+  },
 ];
 
 const CITY_MAP = {};

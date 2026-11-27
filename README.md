@@ -42,6 +42,7 @@ curl "http://服务器IP:8006/api/tianqi?city=bengbushi&key=你的PROXY_KEY"
 |------|--------|----------|
 | 兰陵县（山东临沂） | 371324 | lanlingxian、lanling、llx、兰陵、兰陵县 |
 | 蚌埠市（安徽） | 340300 | bengbushi、bengbu、bangbushi、bangbu、bbs、蚌埠、蚌埠市 |
+| 张店区（山东淄博） | 370303 | zhangdianqu、zhangdian、zdq、张店、张店区 |
 
 添加新城市：编辑 `server.js` 顶部的 `CITY_LIST`，照格式加一条（经纬度用于 Open-Meteo 兜底源，txProvince/txCity/txCounty 用于腾讯源），然后 `systemctl restart amap-weather-proxy`。
 
