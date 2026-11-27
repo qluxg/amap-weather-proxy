@@ -502,7 +502,9 @@ WantedBy=multi-user.target
 UNITEOF
 
 systemctl daemon-reload
-systemctl enable --now "$SERVICE_NAME"
+systemctl enable "$SERVICE_NAME"
+# 用 restart 而不是 enable --now：重复安装时旧进程必须换到新代码
+systemctl restart "$SERVICE_NAME"
 
 # ---------- 6. 防火墙放行 ----------
 PORT_NOW="$(grep -E '^PORT=' "$APP_DIR/.env" | cut -d= -f2)"
