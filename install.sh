@@ -2,7 +2,7 @@
 # ============================================================
 # amap-weather-proxy 一键安装脚本
 # 作用：在你的云服务器上部署一个"高德天气格式"的适配接口，
-#       数据源使用 Open-Meteo（免费、无需 key）。
+#       数据源默认腾讯天气（国内直连），Open-Meteo 兜底。
 # 默认端口 8006（对齐你原来的 /api/tianqi 服务）
 # 默认只内置 371324（山东省临沂市兰陵县），可自行扩展。
 # 支持：Debian / Ubuntu / CentOS / Rocky / Alma (systemd)
@@ -72,8 +72,11 @@ const PORT = Number(process.env.PORT || 8006);
 const PROXY_KEY = process.env.PROXY_KEY || '';
 const CACHE_TTL_MS = Number(process.env.CACHE_TTL_MS || 10 * 60 * 1000);
 const RATE_LIMIT_PER_MIN = Number(process.env.RATE_LIMIT_PER_MIN || 60);
-const FETCH_TIMEOUT_MS = Number(process.env.FETCH_TIMEOUT_MS || 20000);
+const FETCH_TIMEOUT_MS = Number(process.env.FETCH_TIMEOUT_MS || 10000);
 const FETCH_RETRIES = Number(process.env.FETCH_RETRIES || 2);
+// 数据源：auto（默认，腾讯天气优先、Open-Meteo 兜底）/ tencent / openmeteo
+const PROVIDER = (process.env.PROVIDER || 'auto').toLowerCase();
+const TENCENT_BASE = process.env.TENCENT_BASE || 'https://wis.qq.com';
 const UPSTREAM_BASE = process.env.UPSTREAM_BASE || 'https://api.open-meteo.com';
 
 // ---------- 城市映射表：adcode -> 经纬度 ----------
@@ -86,6 +89,10 @@ const CITY_MAP = {
     adcode: '371324',
     latitude: 34.858235,
     longitude: 118.070912,
+    // 腾讯天气接口用的行政区名称
+    txProvince: '山东',
+    txCity: '临沂',
+    txCounty: '兰陵',
   },
 };
 
@@ -117,7 +124,7 @@ function send(res, httpCode, obj) {
   res.writeHead(httpCode, {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
-    'X-Data-Source': 'Weather data by Open-Meteo.com (CC BY 4.0)',
+    'X-Data-Source': 'Tencent Weather / Open-Meteo.com',
   });
   res.end(body);
 }
@@ -170,18 +177,98 @@ function modeValue(arr) {
   return best;
 }
 
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 async function fetchJson(url, timeoutMs) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const resp = await fetch(url, { signal: controller.signal });
-    if (!resp.ok) throw new Error(`Open-Meteo HTTP ${resp.status}`);
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     return await resp.json();
   } finally {
     clearTimeout(timer);
   }
 }
 
+async function fetchJsonWithRetry(url) {
+  let lastErr = null;
+  for (let attempt = 0; attempt <= FETCH_RETRIES; attempt += 1) {
+    try {
+      return await fetchJson(url, FETCH_TIMEOUT_MS);
+    } catch (err) {
+      lastErr = err;
+      if (attempt < FETCH_RETRIES) await sleep(1000 * (attempt + 1));
+    }
+  }
+  throw lastErr;
+}
+
+function numOrNull(v) {
+  if (v === null || v === undefined || v === '') return null;
+  const n = Number(v);
+  return isNaN(n) ? null : n;
+}
+
+// '西南风' -> '西南'；'无持续风向' 保持不变
+function stripFeng(name) {
+  if (!name || name === '无持续风向') return name || '';
+  return name.replace(/风$/, '');
+}
+
+// 腾讯 update_time '202611270900' -> '2026-11-27 09:00:00'
+function formatCompactTime(s) {
+  if (!s || s.length < 12) return '';
+  return `${s.slice(0, 4)}-${s.slice(4, 6)}-${s.slice(6, 8)} ${s.slice(8, 10)}:${s.slice(10, 12)}:00`;
+}
+
+// ---------- 数据源：腾讯天气（国内直连，无需 key） ----------
+async function fetchTencent(cityInfo, extensions) {
+  const params = new URLSearchParams({
+    source: 'pc',
+    weather_type: extensions === 'all' ? 'observe|forecast_24h' : 'observe',
+    province: cityInfo.txProvince,
+    city: cityInfo.txCity,
+    county: cityInfo.txCounty,
+  });
+  const json = await fetchJsonWithRetry(`${TENCENT_BASE}/weather/common?${params.toString()}`);
+  if (!json || json.status !== 200 || !json.data || !json.data.observe) {
+    throw new Error('腾讯天气返回异常');
+  }
+  const ob = json.data.observe;
+  const live = {
+    weather: ob.weather_short || ob.weather || '',
+    temperature: numOrNull(ob.degree),
+    humidity: numOrNull(ob.humidity),
+    winddirection: stripFeng(ob.wind_direction_name || ''),
+    windpower: ob.wind_power || '',
+    reporttime: formatCompactTime(ob.update_time),
+  };
+  const forecast = [];
+  if (extensions === 'all') {
+    const f = json.data.forecast_24h || {};
+    const days = Object.keys(f).sort((a, b) => Number(a) - Number(b)).map((k) => f[k]).slice(0, 4);
+    for (const d of days) {
+      forecast.push({
+        date: d.time,
+        week: String(new Date(`${d.time}T00:00:00+08:00`).getDay()),
+        dayweather: d.day_weather_short || d.day_weather || '',
+        nightweather: d.night_weather_short || d.night_weather || '',
+        daytemp: numOrNull(d.max_degree),
+        nighttemp: numOrNull(d.min_degree),
+        daywind: stripFeng(d.day_wind_direction || ''),
+        nightwind: stripFeng(d.night_wind_direction || ''),
+        daypower: d.day_wind_power || '',
+        nightpower: d.night_wind_power || '',
+      });
+    }
+  }
+  return { live, forecast };
+}
+
+// ---------- 数据源：Open-Meteo（欧美节点，海外服务器可用） ----------
 async function fetchOpenMeteo(cityInfo, extensions) {
   const params = new URLSearchParams({
     latitude: String(cityInfo.latitude),
@@ -195,99 +282,114 @@ async function fetchOpenMeteo(cityInfo, extensions) {
     params.set('daily', 'weather_code,temperature_2m_max,temperature_2m_min,wind_speed_10m_max,wind_direction_10m_dominant');
     params.set('forecast_days', '4');
   }
-  const url = `${UPSTREAM_BASE}/v1/forecast?${params.toString()}`;
+  const data = await fetchJsonWithRetry(`${UPSTREAM_BASE}/v1/forecast?${params.toString()}`);
+  const c = data.current || {};
+  const live = {
+    weather: weatherText(c.weather_code),
+    temperature: numOrNull(c.temperature_2m),
+    humidity: numOrNull(c.relative_humidity_2m),
+    winddirection: windDirection(c.wind_direction_10m),
+    windpower: windPower(c.wind_speed_10m),
+    reporttime: formatTime(c.time),
+  };
+  const forecast = [];
+  if (extensions === 'all') {
+    const daily = data.daily || {};
+    const hourly = data.hourly || { time: [], weather_code: [], is_day: [] };
+    const times = daily.time || [];
+    times.forEach((dateStr, i) => {
+      const dayCodes = [];
+      const nightCodes = [];
+      for (let h = 0; h < hourly.time.length; h += 1) {
+        if (!hourly.time[h].startsWith(dateStr)) continue;
+        if (hourly.is_day[h] === 1) dayCodes.push(hourly.weather_code[h]);
+        else nightCodes.push(hourly.weather_code[h]);
+      }
+      const dayCode = dayCodes.length ? modeValue(dayCodes) : (daily.weather_code || [])[i];
+      const nightCode = nightCodes.length ? modeValue(nightCodes) : (daily.weather_code || [])[i];
+      const windDir = (daily.wind_direction_10m_dominant || [])[i];
+      const windMax = (daily.wind_speed_10m_max || [])[i];
+      forecast.push({
+        date: dateStr,
+        week: String(new Date(`${dateStr}T00:00:00+08:00`).getDay()),
+        dayweather: weatherText(dayCode),
+        nightweather: weatherText(nightCode),
+        daytemp: numOrNull((daily.temperature_2m_max || [])[i]),
+        nighttemp: numOrNull((daily.temperature_2m_min || [])[i]),
+        daywind: windDirection(windDir),
+        nightwind: windDirection(windDir),
+        daypower: windPower(windMax),
+        nightpower: windPower(windMax),
+      });
+    });
+  }
+  return { live, forecast };
+}
+
+// 按配置选择数据源；auto 时腾讯失败自动回退 Open-Meteo
+async function fetchWeather(cityInfo, extensions) {
+  const order = PROVIDER === 'tencent' ? ['tencent']
+    : PROVIDER === 'openmeteo' ? ['openmeteo']
+    : ['tencent', 'openmeteo'];
   let lastErr = null;
-  for (let attempt = 0; attempt <= FETCH_RETRIES; attempt += 1) {
+  for (const p of order) {
     try {
-      return await fetchJson(url, FETCH_TIMEOUT_MS);
+      return p === 'tencent'
+        ? await fetchTencent(cityInfo, extensions)
+        : await fetchOpenMeteo(cityInfo, extensions);
     } catch (err) {
       lastErr = err;
-      if (attempt < FETCH_RETRIES) {
-        await new Promise((resolve) => setTimeout(resolve, 1000 * (attempt + 1)));
-      }
+      console.error(`[${new Date().toISOString()}] provider ${p} failed: ${(err && err.message) || err}`);
     }
   }
   throw lastErr;
 }
 
-function buildLive(cityInfo, data) {
-  const c = data.current || {};
+function buildLive(cityInfo, n) {
+  const t = n.live.temperature;
+  const h = n.live.humidity;
   return {
     province: cityInfo.province,
     city: cityInfo.city,
     adcode: cityInfo.adcode,
-    weather: weatherText(c.weather_code),
-    temperature: c.temperature_2m == null ? '' : String(Math.round(c.temperature_2m)),
-    winddirection: windDirection(c.wind_direction_10m),
-    windpower: windPower(c.wind_speed_10m),
-    humidity: c.relative_humidity_2m == null ? '' : String(Math.round(c.relative_humidity_2m)),
-    reporttime: formatTime(c.time),
+    weather: n.live.weather,
+    temperature: t == null ? '' : String(Math.round(t)),
+    winddirection: n.live.winddirection,
+    windpower: n.live.windpower,
+    humidity: h == null ? '' : String(Math.round(h)),
+    reporttime: n.live.reporttime,
   };
 }
 
 // 兼容你原来的 /api/tianqi 返回格式（code/message/data + float 字段）
-function buildTianqi(cityInfo, data) {
-  const c = data.current || {};
-  const t = c.temperature_2m;
-  const h = c.relative_humidity_2m;
-  return {
-    code: 200,
-    message: 'success',
-    data: {
-      province: cityInfo.provinceShort || cityInfo.province,
-      city: cityInfo.city,
-      adcode: cityInfo.adcode,
-      weather: weatherText(c.weather_code),
-      temperature: t == null ? '' : String(Math.round(t)),
-      winddirection: windDirection(c.wind_direction_10m),
-      windpower: windPower(c.wind_speed_10m),
-      humidity: h == null ? '' : String(Math.round(h)),
-      reporttime: formatTime(c.time),
-      temperature_float: t == null ? '' : Number(t).toFixed(1),
-      humidity_float: h == null ? '' : Number(h).toFixed(1),
-    },
-  };
+function buildTianqi(cityInfo, n) {
+  const base = buildLive(cityInfo, n);
+  const t = n.live.temperature;
+  const h = n.live.humidity;
+  base.province = cityInfo.provinceShort || cityInfo.province;
+  base.temperature_float = t == null ? '' : Number(t).toFixed(1);
+  base.humidity_float = h == null ? '' : Number(h).toFixed(1);
+  return { code: 200, message: 'success', data: base };
 }
 
-function buildForecast(cityInfo, data) {
-  const daily = data.daily || {};
-  const hourly = data.hourly || { time: [], weather_code: [], is_day: [] };
-  const times = daily.time || [];
-  const casts = times.map((dateStr, i) => {
-    const dayCodes = [];
-    const nightCodes = [];
-    for (let h = 0; h < hourly.time.length; h += 1) {
-      if (!hourly.time[h].startsWith(dateStr)) continue;
-      if (hourly.is_day[h] === 1) dayCodes.push(hourly.weather_code[h]);
-      else nightCodes.push(hourly.weather_code[h]);
-    }
-    const dayCode = dayCodes.length ? modeValue(dayCodes) : (daily.weather_code || [])[i];
-    const nightCode = nightCodes.length ? modeValue(nightCodes) : (daily.weather_code || [])[i];
-    const week = String(new Date(`${dateStr}T00:00:00+08:00`).getDay());
-    const maxT = (daily.temperature_2m_max || [])[i];
-    const minT = (daily.temperature_2m_min || [])[i];
-    const windDir = (daily.wind_direction_10m_dominant || [])[i];
-    const windMax = (daily.wind_speed_10m_max || [])[i];
-    return {
-      date: dateStr,
-      week,
-      dayweather: weatherText(dayCode),
-      nightweather: weatherText(nightCode),
-      daytemp: maxT == null ? '' : String(Math.round(maxT)),
-      nighttemp: minT == null ? '' : String(Math.round(minT)),
-      daywind: windDirection(windDir),
-      nightwind: windDirection(windDir),
-      daypower: windPower(windMax),
-      nightpower: windPower(windMax),
-    };
-  });
-  const reporttime = formatTime(((data.current || {}).time) || '');
+function buildForecast(cityInfo, n) {
   return {
     city: cityInfo.city,
     adcode: cityInfo.adcode,
     province: cityInfo.province,
-    reporttime,
-    casts,
+    reporttime: n.live.reporttime,
+    casts: n.forecast.map((cst) => ({
+      date: cst.date,
+      week: cst.week,
+      dayweather: cst.dayweather,
+      nightweather: cst.nightweather,
+      daytemp: cst.daytemp == null ? '' : String(Math.round(cst.daytemp)),
+      nighttemp: cst.nighttemp == null ? '' : String(Math.round(cst.nighttemp)),
+      daywind: cst.daywind,
+      nightwind: cst.nightwind,
+      daypower: cst.daypower,
+      nightpower: cst.nightpower,
+    })),
   };
 }
 
@@ -329,7 +431,7 @@ const server = http.createServer(async (req, res) => {
       return send(res, 200, hit.payload);
     }
 
-    const data = await fetchOpenMeteo(cityInfo, extensions);
+    const data = await fetchWeather(cityInfo, extensions);
     let payload;
     if (isTianqi) {
       payload = buildTianqi(cityInfo, data);
@@ -381,7 +483,7 @@ chown -R "$APP_USER":"$APP_USER" "$APP_DIR" 2>/dev/null || chown -R "$APP_USER" 
 NODE_BIN="$(command -v node)"
 cat > "/etc/systemd/system/$SERVICE_NAME.service" <<UNITEOF
 [Unit]
-Description=AMap-compatible weather proxy (Open-Meteo backend)
+Description=AMap-compatible weather proxy (Tencent Weather / Open-Meteo backend)
 After=network.target
 
 [Service]

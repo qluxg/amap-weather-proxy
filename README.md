@@ -1,6 +1,6 @@
 # amap-weather-proxy
 
-高德天气格式的天气代理服务，数据源为 [Open-Meteo](https://open-meteo.com)（免费、无需 API Key）。
+高德天气格式的天气代理服务。默认数据源为**腾讯天气**（国内直连、免 Key），失败时自动回退 **Open-Meteo**（欧美节点，适合海外服务器）。
 部署后，客户端无需改动解析逻辑即可从高德天气 API 迁移过来。
 
 内置城市：`371324` 山东省临沂市兰陵县（可在 `server.js` 的 `CITY_MAP` 中扩展）。
@@ -70,6 +70,8 @@ systemctl restart amap-weather-proxy    # 重启
 
 ## 说明
 
-- 实况缓存 10 分钟，单 IP 每分钟限 60 次，保护 Open-Meteo 免费额度
-- Open-Meteo 免费版限非商业用途（1 万次/日），数据需在应用中署名 `Weather data by Open-Meteo.com`（CC BY 4.0）
+- 实况缓存 10 分钟，单 IP 每分钟限 60 次
+- 数据源可用环境变量切换：`.env` 里加 `PROVIDER=tencent`（只用腾讯）、`PROVIDER=openmeteo`（只用 Open-Meteo）或 `PROVIDER=auto`（默认，腾讯优先、失败自动回退）
+- 腾讯天气接口为网页版公开接口，国内服务器直连稳定；海外服务器建议 `PROVIDER=openmeteo`
+- 使用 Open-Meteo 数据时需按 CC BY 4.0 署名 `Weather data by Open-Meteo.com`
 - 正式上线建议在前面套 Nginx + HTTPS
