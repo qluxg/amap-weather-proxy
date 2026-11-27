@@ -79,22 +79,48 @@ const PROVIDER = (process.env.PROVIDER || 'auto').toLowerCase();
 const TENCENT_BASE = process.env.TENCENT_BASE || 'https://wis.qq.com';
 const UPSTREAM_BASE = process.env.UPSTREAM_BASE || 'https://api.open-meteo.com';
 
-// ---------- 城市映射表：adcode -> 经纬度 ----------
-// 需要支持更多城市时，按同样格式往下加即可。
-const CITY_MAP = {
-  '371324': {
+// ---------- 城市表：按这个格式往下加即可扩展 ----------
+// aliases 里放拼音、拼音+shi/xian、中文名、缩写，都可以用来查询。
+const CITY_LIST = [
+  {
+    adcode: '371324',
     province: '山东省',
     provinceShort: '山东',
     city: '兰陵县',
-    adcode: '371324',
     latitude: 34.858235,
     longitude: 118.070912,
-    // 腾讯天气接口用的行政区名称
     txProvince: '山东',
     txCity: '临沂',
     txCounty: '兰陵',
+    aliases: ['lanlingxian', 'lanling', 'llx', '兰陵', '兰陵县'],
   },
-};
+  {
+    adcode: '340300',
+    province: '安徽省',
+    provinceShort: '安徽',
+    city: '蚌埠市',
+    latitude: 32.9163,
+    longitude: 117.3897,
+    txProvince: '安徽',
+    txCity: '蚌埠',
+    txCounty: '',
+    aliases: ['bengbushi', 'bengbu', 'bangbushi', 'bangbu', 'bbs', '蚌埠', '蚌埠市'],
+  },
+];
+
+const CITY_MAP = {};
+const ALIAS_MAP = {};
+for (const c of CITY_LIST) {
+  CITY_MAP[c.adcode] = c;
+  for (const a of c.aliases || []) ALIAS_MAP[String(a).toLowerCase()] = c;
+}
+
+// city 参数支持：adcode（371324）、拼音（lanlingxian）、中文（兰陵县）
+function resolveCity(input) {
+  if (!input) return CITY_MAP['371324'];
+  const s = String(input).trim().toLowerCase();
+  return CITY_MAP[s] || ALIAS_MAP[s] || null;
+}
 
 // WMO weather_code -> 中文天气现象
 const WMO_TEXT = {
@@ -231,8 +257,8 @@ async function fetchTencent(cityInfo, extensions) {
     weather_type: extensions === 'all' ? 'observe|forecast_24h' : 'observe',
     province: cityInfo.txProvince,
     city: cityInfo.txCity,
-    county: cityInfo.txCounty,
   });
+  if (cityInfo.txCounty) params.set('county', cityInfo.txCounty);
   const json = await fetchJsonWithRetry(`${TENCENT_BASE}/weather/common?${params.toString()}`);
   if (!json || json.status !== 200 || !json.data || !json.data.observe) {
     throw new Error('腾讯天气返回异常');
@@ -395,7 +421,8 @@ function buildForecast(cityInfo, n) {
 
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost');
-  const isTianqi = url.pathname === '/api/tianqi';
+  const tianqiMatch = url.pathname.match(/^\/api\/tianqi(?:\/([^/]+))?\/?$/);
+  const isTianqi = Boolean(tianqiMatch);
   try {
     if (url.pathname === '/healthz') {
       return send(res, 200, { status: '1', info: 'OK' });
@@ -417,15 +444,18 @@ const server = http.createServer(async (req, res) => {
       return send(res, 200, fail('INVALID_USER_KEY', '10001'));
     }
 
-    const cityCode = q.get('city') || '371324';
-    const cityInfo = CITY_MAP[cityCode];
+    const cityInput = isTianqi && tianqiMatch[1]
+      ? decodeURIComponent(tianqiMatch[1])
+      : (q.get('city') || '');
+    const cityInfo = resolveCity(cityInput);
     if (!cityInfo) {
-      if (isTianqi) return send(res, 200, { code: 400, message: '不支持的城市 adcode', data: null });
-      return send(res, 200, fail('不支持的城市 adcode（当前仅支持 371324）', '20000'));
+      const msg = `不支持的城市：${cityInput}（支持拼音/中文/adcode，如 lanlingxian、bengbushi、340300）`;
+      if (isTianqi) return send(res, 200, { code: 400, message: msg, data: null });
+      return send(res, 200, fail(msg, '20000'));
     }
 
     const extensions = (q.get('extensions') || 'base').toLowerCase();
-    const cacheKey = `${url.pathname}:${cityCode}:${extensions}`;
+    const cacheKey = `${url.pathname}:${cityInfo.adcode}:${extensions}`;
     const hit = cache.get(cacheKey);
     if (hit && Date.now() - hit.time < CACHE_TTL_MS) {
       return send(res, 200, hit.payload);
@@ -531,8 +561,11 @@ echo " 请妥善保管，勿使用已泄露的旧高德 Key。"
 echo "------------------------------------------------------------"
 echo " 本机测试（与你原 /api/tianqi 完全同格式）："
 echo "   curl \"http://127.0.0.1:${PORT_NOW}/api/tianqi?key=${KEY_NOW}\""
+echo " 按城市查询（拼音/中文/adcode 均可）："
+echo "   curl \"http://127.0.0.1:${PORT_NOW}/api/tianqi/lanlingxian?key=${KEY_NOW}\""
+echo "   curl \"http://127.0.0.1:${PORT_NOW}/api/tianqi/bengbushi?key=${KEY_NOW}\""
 echo " 外网调用（把 IP 换成你的公网 IP 或域名）："
-echo "   http://你的公网IP:${PORT_NOW}/api/tianqi?key=${KEY_NOW}"
+echo "   http://你的公网IP:${PORT_NOW}/api/tianqi/bengbushi?key=${KEY_NOW}"
 echo " 高德标准格式（可选）："
 echo "   http://你的公网IP:${PORT_NOW}/v3/weather/weatherInfo?city=371324&key=${KEY_NOW}"
 echo " 天气预报（当天+未来3天）："

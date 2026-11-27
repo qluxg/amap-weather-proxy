@@ -24,8 +24,26 @@ curl -fsSL https://raw.githubusercontent.com/qluxg/amap-weather-proxy/main/insta
 ### 1. `/api/tianqi`（与原自建接口同格式）
 
 ```bash
+# 默认城市（兰陵县）
 curl "http://服务器IP:8006/api/tianqi?key=你的PROXY_KEY"
+
+# 按城市查询：路径带拼音/中文/adcode 均可
+curl "http://服务器IP:8006/api/tianqi/lanlingxian?key=你的PROXY_KEY"
+curl "http://服务器IP:8006/api/tianqi/bengbushi?key=你的PROXY_KEY"
+curl "http://服务器IP:8006/api/tianqi/兰陵县?key=你的PROXY_KEY"
+
+# 或者用 city 参数
+curl "http://服务器IP:8006/api/tianqi?city=bengbushi&key=你的PROXY_KEY"
 ```
+
+目前内置城市：
+
+| 城市 | adcode | 可用别名 |
+|------|--------|----------|
+| 兰陵县（山东临沂） | 371324 | lanlingxian、lanling、llx、兰陵、兰陵县 |
+| 蚌埠市（安徽） | 340300 | bengbushi、bengbu、bangbushi、bangbu、bbs、蚌埠、蚌埠市 |
+
+添加新城市：编辑 `server.js` 顶部的 `CITY_LIST`，照格式加一条（经纬度用于 Open-Meteo 兜底源，txProvince/txCity/txCounty 用于腾讯源），然后 `systemctl restart amap-weather-proxy`。
 
 返回示例：
 
