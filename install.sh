@@ -72,6 +72,9 @@ const PORT = Number(process.env.PORT || 8006);
 const PROXY_KEY = process.env.PROXY_KEY || '';
 const CACHE_TTL_MS = Number(process.env.CACHE_TTL_MS || 10 * 60 * 1000);
 const RATE_LIMIT_PER_MIN = Number(process.env.RATE_LIMIT_PER_MIN || 60);
+const FETCH_TIMEOUT_MS = Number(process.env.FETCH_TIMEOUT_MS || 20000);
+const FETCH_RETRIES = Number(process.env.FETCH_RETRIES || 2);
+const UPSTREAM_BASE = process.env.UPSTREAM_BASE || 'https://api.open-meteo.com';
 
 // ---------- 城市映射表：adcode -> 经纬度 ----------
 // 需要支持更多城市时，按同样格式往下加即可。
@@ -167,6 +170,18 @@ function modeValue(arr) {
   return best;
 }
 
+async function fetchJson(url, timeoutMs) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const resp = await fetch(url, { signal: controller.signal });
+    if (!resp.ok) throw new Error(`Open-Meteo HTTP ${resp.status}`);
+    return await resp.json();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function fetchOpenMeteo(cityInfo, extensions) {
   const params = new URLSearchParams({
     latitude: String(cityInfo.latitude),
@@ -180,15 +195,19 @@ async function fetchOpenMeteo(cityInfo, extensions) {
     params.set('daily', 'weather_code,temperature_2m_max,temperature_2m_min,wind_speed_10m_max,wind_direction_10m_dominant');
     params.set('forecast_days', '4');
   }
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 8000);
-  try {
-    const resp = await fetch(`https://api.open-meteo.com/v1/forecast?${params.toString()}`, { signal: controller.signal });
-    if (!resp.ok) throw new Error(`Open-Meteo HTTP ${resp.status}`);
-    return await resp.json();
-  } finally {
-    clearTimeout(timer);
+  const url = `${UPSTREAM_BASE}/v1/forecast?${params.toString()}`;
+  let lastErr = null;
+  for (let attempt = 0; attempt <= FETCH_RETRIES; attempt += 1) {
+    try {
+      return await fetchJson(url, FETCH_TIMEOUT_MS);
+    } catch (err) {
+      lastErr = err;
+      if (attempt < FETCH_RETRIES) {
+        await new Promise((resolve) => setTimeout(resolve, 1000 * (attempt + 1)));
+      }
+    }
   }
+  throw lastErr;
 }
 
 function buildLive(cityInfo, data) {
